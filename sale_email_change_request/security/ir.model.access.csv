@@ -1,0 +1,5 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_sale_email_change_salesman,sale.email.change salesman,model_sale_email_change,sales_team.group_sale_salesman,1,1,0,0
+access_sale_email_change_manager,sale.email.change manager,model_sale_email_change,sales_team.group_sale_manager,1,1,1,1
+access_sale_email_change_line_salesman,sale.email.change.line salesman,model_sale_email_change_line,sales_team.group_sale_salesman,1,0,0,0
+access_sale_email_change_line_manager,sale.email.change.line manager,model_sale_email_change_line,sales_team.group_sale_manager,1,1,1,1
