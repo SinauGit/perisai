@@ -2,12 +2,40 @@ import re
 from datetime import datetime
 from html import unescape
 
+from lxml import html as lxml_html
 from markupsafe import Markup, escape
 
 from odoo import _, api, fields, models, tools
 
 QTY_RE = re.compile(r'^[ \t]*QTY[ \t]*:[ \t]*(.+?)[ \t]*=[ \t]*(\d+(?:[.,]\d+)?)[ \t]*$', re.I | re.M)
 DATE_RE = re.compile(r'^[ \t]*TANGGAL[ \t]*:[ \t]*(\d{1,2}/\d{1,2}/\d{4})[ \t]*$', re.I | re.M)
+CODE_PREFIX_RE = re.compile(r'^\[[^\]]*\]\s*')
+QUOTE_XPATH = './/blockquote | .//*[@data-o-mail-quote] | .//*[contains(@class, "gmail_quote")]'
+OUTLOOK_XPATH = './/*[@id="appendonsend" or @id="divRplyFwdMsg"]'
+
+
+def _normalize(value):
+    return ' '.join((value or '').split()).lower()
+
+
+def _email_body_to_text(body):
+    if not body or not body.strip():
+        return ''
+    root = lxml_html.fragment_fromstring(body, create_parent='div')
+    for marker in root.xpath(OUTLOOK_XPATH):
+        parent = marker.getparent()
+        if parent is None:
+            continue
+        for sibling in list(marker.itersiblings()):
+            parent.remove(sibling)
+        marker.tail = None
+        parent.remove(marker)
+    for node in root.xpath(QUOTE_XPATH):
+        if node.getparent() is not None:
+            node.drop_tree()
+    html = lxml_html.tostring(root, encoding='unicode')
+    html = re.sub(r'(?i)<\s*br\s*/?>|</\s*(?:p|div|li|tr)\s*>', '\n', html)
+    return unescape(re.sub(r'<[^>]+>', '', html)).replace('\xa0', ' ')
 
 
 class SaleOrder(models.Model):
@@ -35,10 +63,31 @@ class SaleOrder(models.Model):
         body = Markup('<br/>').join(escape(line) for line in lines)
         self.sudo().message_post(body=body, message_type='comment', subtype_xmlid='mail.mt_note')
 
+    def _find_email_change_line(self, value):
+        self.ensure_one()
+        lines = self.order_line.filtered(lambda l: not l.display_type and l.product_id)
+        key = _normalize(value)
+        matches = lines.filtered(lambda l: _normalize(l.product_id.default_code) == key)
+        if matches:
+            return matches
+        name_key = _normalize(CODE_PREFIX_RE.sub('', value))
+        lang = self.partner_id.lang
+
+        def full_names(line):
+            product = line.product_id
+            names = [product.display_name, product.with_context(lang=lang).display_name, (line.name or '').split('\n')[0]]
+            return {_normalize(CODE_PREFIX_RE.sub('', n)) for n in names if n}
+
+        matches = lines.filtered(lambda l: name_key in full_names(l))
+        if matches:
+            return matches
+        return lines.filtered(
+            lambda l: name_key in (_normalize(l.product_id.name), _normalize(l.product_id.with_context(lang=lang).name))
+        )
+
     def _process_email_change(self, message):
         self.ensure_one()
-        html = re.sub(r'(?i)<\s*br\s*/?>|</\s*(?:p|div|li|tr)\s*>', '\n', message.body or '')
-        text = unescape(re.sub(r'<[^>]+>', '', html))
+        text = _email_body_to_text(message.body)
         qty_matches = QTY_RE.findall(text)
         date_match = DATE_RE.search(text)
         if not qty_matches and not date_match:
@@ -62,16 +111,13 @@ class SaleOrder(models.Model):
         seen = set()
         for code, qty in qty_matches:
             code = code.strip()
-            key = code.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            order_lines = self.order_line.filtered(
-                lambda l, k=key: not l.display_type and (l.product_id.default_code or '').lower() == k
-            )
+            order_lines = self._find_email_change_line(code)
             if len(order_lines) != 1:
                 errors.append(_('Produk %s tidak ditemukan atau ganda di SO.', code))
                 continue
+            if order_lines.id in seen:
+                continue
+            seen.add(order_lines.id)
             qty_new = float(qty.replace(',', '.'))
             if qty_new <= 0:
                 errors.append(_('Qty produk %s tidak valid.', code))
